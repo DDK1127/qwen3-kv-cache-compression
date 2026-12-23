@@ -1,6 +1,6 @@
 # Qwen3-8B KV Cache Compression
 
-This repo holds my solution and experiment log for the **NYCU KV Cache Compression Hackathon** (Dec 11–13, 2026).
+This repo holds my solution and experiment log for the **NYCU KV Cache Compression Hackathon** (Dec 11–13, 2026). The full experiment log is in [EXPERIMENTS.md](EXPERIMENTS.md).
 
 ## Final result
 
@@ -267,7 +267,7 @@ The harness was checked against the leaderboard: sub2 scored 98.3 locally and 98
 | `kvh/` | Tooling:<br>• harness: `core.py`, `sweep.py`<br>• checks: `precheck.py`, `check_identical.py`, `make_sub.py`<br>• calibration: `calibrate.py`, `observe_sens.py`, `alloc*.py`<br>• rANS prototypes<br>• dataset builders: `make_dev.py`, `make_holdout.py`, `make_lbx.py`, …<br>• analysis probes |
 | `scripts/` | • `build_sub.sh`: freeze + precheck + identity checks<br>• `validate_sub.sh`: run all validation splits<br>• `E_sub*.env`: per-submission configs<br>• `patch_v40.py` … `patch_v59.py`: the source patches that built each version |
 | `data/samples/` | Small public data samples (§4) |
-| `docs/zh/` | Notes written during the contest, in Chinese: method summary, detailed results, timeline, bottleneck analysis |
+| `EXPERIMENTS.md` | Experiment log: every stage with its numbers, ablations, negative results and calibration to the leaderboard |
 
 Environment:
 - Development on 1× NVIDIA RTX A6000 (48 GB); grading on an RTX 5090 (32 GB).
