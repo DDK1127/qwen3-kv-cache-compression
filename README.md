@@ -1,81 +1,186 @@
-# Qwen3-8B KV Cache 壓縮
+# Qwen3-8B KV Cache Compression
 
-這是 NYCU KV Cache Compression Hackathon（2026/12/11–12/13）的解法與實驗紀錄。
+This repo holds my solution and experiment log for the **NYCU KV Cache Compression Hackathon** (Dec 11–13, 2026).
 
-題目要把 Qwen3-8B 長文 prefill 之後的 KV cache 壓成 bytes，再還原回去。評分規則：
-- 線上 performance 必須 **≥ 95**（以未壓縮為 100）。
-- 在這個前提下，**壓縮率越高越好**。
-- 評分機是 query-agnostic：壓縮時看不到問題，問題在解壓縮之後才給。
+**Final result: 250.15× compression at 98.76 performance** (submission #1452, `solution/compress.py`).
 
-## 最終成績
+---
 
-| 繳交 | 壓縮率 | performance | 平均保留 token 比例 | 每題時間 |
-| --- | --- | --- | --- | --- |
-| **sub38（#1452）** | **250.15×** | **98.76** ✅ | 79.49% | 3.04 s |
+## 1. The task
 
-最終版程式是 [`solution/compress.py`](solution/compress.py)，所有參數都已固定在檔案裡。
+For each test item, Qwen3-8B prefills a long context (4k–16k tokens). The submission gets the resulting KV cache and must do two things:
 
-## 方法
+- `compress(kv, ...)` turns the cache into a small object. The grader measures its size with `torch.save`.
+- `decompress(obj)` rebuilds a KV cache that the model then uses to answer.
 
-整條流程只在**壓縮端**用模型，解壓縮端不呼叫模型。
+**Scoring**
 
-1. **挑 token**：用 KVzip 式的 query-agnostic 重要度幫每個（層, kv-head, token）打分數，再做全域 top-k。一般長文保留約 20%。
-2. **補償 token**：每個（層, head）用一個合成 token 代表被丟掉的位置，數量 = 丟掉數 × 0.3。
-3. **依文章格式調整保留量**：
-   - **模板 KV**：共用的文章前綴在解壓縮時重算，不存。
-   - **針句**：只保留在 KVzip 分數最高的 50% 個（層, kv-head）。
-   - **清單改寫**：清單改寫成「KEY: VALUE」再 prefill，保留 22%。
-   - 開頭 24 個 token（任務說明）一律保留。
-4. **量化**：
-   - K 先去掉 RoPE，再做每 head 的 PCA。
-   - K / V 用每層一組的步長做純量量化，平均約 1.0 bit / 元素（K ≈ 0.6，V ≈ 1.4）。
-5. **跨層預測**：用上一層已還原的 V 預測這層 V，再用這層 V 預測 K，只編殘差。這是閉迴路，誤差不會累積；預測矩陣存在 `assets.pt`。
-6. **熵編碼**：參數化機率模型的 rANS，保留位置表用二元 rANS，外層再包一層 lzma。
+- **Compression ratio** = Σ original bf16 KV bytes ÷ Σ compressed bytes.
+- **Performance** = 100 × Σ score with the compressed cache ÷ Σ score with the uncompressed cache.
+- A submission counts only if performance ≥ 95. Among those, the highest compression ratio wins.
 
-## 線上繳交紀錄（節錄）
+**Constraints**
 
-| 繳交 | 方法 | 壓縮率 / perf |
+- **Query-agnostic.** `compress()` sees only the context. The question is fed after `decompress()`, so no compression decision can depend on the question.
+- 60 s per item on an RTX 5090 (32 GB), covering prefill, compress, serialize, decompress and decode.
+- `decompress()` may not call the model. `compress()` may run extra forward passes, but must not modify weights and must remove any hooks before returning.
+- Timeouts, OOM or runtime errors fail the whole submission and use up one of 3 submissions per 8-hour window.
+
+---
+
+## 2. Method
+
+The bytes come from two things: **how many (layer, head, token) entries are kept**, and **how many bits each kept entry costs**. At the end the budget was roughly 20% of entries kept on generic text, at about 1.0 bit per element (keys ≈ 0.6, values ≈ 1.4) instead of 16.
+
+### 2.1 Choosing what to keep
+
+1. **KVzip-style importance scores (query-agnostic).**
+   - After prefill, `compress()` appends "Repeat the previous context exactly." and lets the model reconstruct the context in 2048-token chunks.
+   - The attention each context entry receives during reconstruction is its importance score. Scores are per (layer, kv-head, token); GQA groups take the max over their query heads.
+   - A **global top-k** across all layers and heads keeps 20% of entries, so layers and heads that matter more get more of the budget.
+   - **Adaptive keep:** on very repetitive contexts, where few entries pass a score threshold (τ = 0.006), the keep fraction drops further (floor 3%).
+2. **Compensation tokens.**
+   - For each (layer, head), the dropped keys and values are averaged into one vector.
+   - On decompress, that vector is replicated `0.3 × (number dropped)` times. This gives back part of the softmax mass the dropped tokens used to absorb, so attention on the kept tokens is not over-concentrated.
+   - Compensation stays in fp16. For format-matched items (below), values are stored in int8.
+3. **Context-format-aware budgets.** These rules recognise the synthetic long-context formats used by RULER-style tasks. A TA confirmed that format-based force-keep is allowed. They do not look at the question.
+   - **Needle sentences** (e.g. `One of the special magic numbers for X is: Y`):
+     - Every candidate answer span is kept, but only in the top 50% of (layer, kv-head) rows. Those rows are ranked by KVzip score on the spans themselves.
+     - The rest of the context keeps 1%.
+     - The first 24 context tokens, which hold the task instruction, are always kept.
+   - **Template KV:**
+     - Common filler-essay openings are stored in `compress.py` as token ids. Their KV is computed once in `__init__`.
+     - An item whose context starts with a template stores only the template id and match length. That part of its cache costs nothing.
+   - **List rewrite:**
+     - A context made mostly of ≥ 15 repeated statements is re-tokenised as compact `KEY: VALUE` lines and prefilled again inside `compress()`.
+     - The new cache keeps 22%. `decompress()` shifts positions so the answer stage sees a consistent cache.
+   - **Single-key needle items** keep only the needle spans; the filler keeps 0%.
+
+### 2.2 Coding what is kept
+
+4. **Transform.**
+   - Keys have RoPE removed first, so they share a basis across positions. Then keys and values get a per-(layer, head) PCA rotation.
+   - Key PCA is weighted by RoPE-pair query energy, and value PCA by the `o_proj` output metric, so the leading components are the ones that matter for attention output.
+   - The bases are calibrated offline on generic text (WikiText-2), never on test data, and stored in `assets.pt`.
+5. **Cross-layer prediction (closed loop).**
+   - Layer *l*'s values are predicted from the already-decoded values of layer *l−1* through a low-rank matrix. Layer *l*'s keys are predicted from layer *l*'s values.
+   - Only the residual is coded. The encoder predicts from *reconstructed* data, exactly like the decoder, so errors do not accumulate.
+6. **Quantization.**
+   - Uniform scalar quantization with one key step and one value step per layer. The steps were allocated from measured per-layer sensitivity: KL divergence of the output under noise, measured with the 20% mask applied.
+   - Values need finer steps than keys. Coarsening values is what failed online early on.
+7. **Entropy coding.**
+   - rANS with a parametric (Laplacian-like) model per stream, written as Triton kernels.
+   - Lossless 2-class context modelling of the coefficients for non-format items.
+   - The keep mask is coded as a per-(layer, head) binary rANS stream.
+   - Everything is packed into one `uint8` tensor, with table parameters and structure lzma-compressed.
+
+### 2.3 What moved the score online
+
+| Submission | Change | Online ratio / perf |
 | --- | --- | --- |
-| sub2 | 全部保留，只做量化 + 熵編碼 | 9.73× / 98.29 ✅ |
-| sub3 | KVzip 保留 25% | 43.91× / 99.66 ✅ |
-| #504 | 保留 20% + 跨層預測 | 76.12× / 97.89 ✅ |
-| #616 | 依文章格式保留 + 補償 | 173.43× / 96.26 ✅ |
-| #1141 sub25 | 單一 key 命中題保留 0% + 無損打包 | 196.49× / 96.26 ✅ |
-| sub35 | + 開頭 24 token 強制保留 | 201.29× / 97.92 ✅ |
-| **#1452 sub38** | **+ 模板 KV + 針句只留 50% head + 清單改寫 22%** | **250.15× / 98.76 ✅** |
-| #1473 sub42 | sub38 + 問答保留 18% + 問答 K 步長 ×2 | 306.14× / 81.52 ❌ |
-| sub46 | sub38 + 問答保留 18%（K 不動）+ 清單 20% | 沒過門檻 |
+| sub1 | Picked tokens using the end of the prompt, which I wrongly took to be the question | 186.85× / **10.92** ❌ |
+| sub2 | Keep everything; transform + quantization + rANS only | 9.73× / 98.29 |
+| sub3 | KVzip keep 25% + per-layer steps | 43.91× / 99.66 |
+| #504 | Keep 20% + cross-layer prediction + rANS mask | 76.12× / 97.89 |
+| #616 | Format-aware keep + compensation | 173.43× / 96.26 |
+| #1141 (sub25) | Single-key needles keep 0% filler + lossless packing | 196.49× / 96.26 |
+| sub35 | Always keep the 24 instruction tokens | 201.29× / 97.92 |
+| **#1452 (sub38)** | **Template KV + needles in top-50% heads + list rewrite at 22%** | **250.15× / 98.76** ✅ |
+| #1473 (sub42) | sub38 + QA keep 18% + QA key step ×2 | 306.14× / 81.52 ❌ |
+| sub46 | sub38 + QA keep 18% (keys untouched) + lists 20% | below 95 ❌ |
 
-完整的數據和分析在 [`docs/RESULTS.md`](docs/RESULTS.md) 和 [`docs/notes/PROGRESS_1213.md`](docs/notes/PROGRESS_1213.md)。
+The full history, including failed submissions, is in [`docs/zh/STATUS.md`](docs/zh/STATUS.md) and [`docs/zh/PROGRESS_1213.md`](docs/zh/PROGRESS_1213.md).
 
-## 學到的事
+### 2.4 Things that did not work
 
-- **刪 token 是壓縮率的主要來源，也是主要的失分來源。** 量化和熵編碼做到後來，無損的部分只剩 2–3% 可以擠。
-- **線上問答對 K 的精度非常敏感。** sub42 只把問答的 K 步長放粗 ×2，線上就從 98.76 掉到 81.52；本地的 RULER、LongBench、擾動資料完全看不出來。
-- **先確認評分流程每一步看到什麼。** 第一版依問題挑 token，線上只拿 10.92，因為評分機在壓縮之後才給問題。
-- **調參只用 dev**，另外留一份沒碰過的 holdout 和分布外資料，交之前再驗證。
-
-## 目錄
-
-| 路徑 | 內容 |
+| Idea | Result |
 | --- | --- |
-| `solution/compress.py` | 最終繳交版（sub38），參數固定 |
-| `solution/compress_dev_v59.py` | 開發版，可以用 `KVC_*` 環境變數調整參數 |
-| `kvh/` | 實驗工具：評分 harness、precheck、calibration（產生 `assets.pt`）、rANS、各種觀察和探測腳本 |
-| `scripts/` | 建版 / 驗證腳本（`build_sub.sh`、`validate_sub.sh`）、每版的參數設定（`E_*.env`）、各版的 patch |
-| `docs/METHODS.md` | 有效 / 無效方法總表 |
-| `docs/RESULTS.md` | 詳細實驗數據 |
-| `docs/notes/` | 比賽期間的進度紀錄、狀態、瓶頸分析 |
+| Query-aware selection (SnapKV, lookahead) | Collapses under query-agnostic grading (10.92 online) |
+| Keeping < 20% on generic long-text QA | Online QA drops fast: 10% keep → 78.42 perf |
+| Coarser key quantization on QA only (sub42) | Online −17 points; invisible on every local set |
+| Coarser value quantization | Online fail (#486: 86.89) |
+| Two-tier keep (extra entries at coarse precision) | Same or worse quality, +4–19% bytes |
+| "Most important facts" probe force-keep | No gain at 20% keep; 90.58 online at 15% |
+| RDOQ, joint K/V predictor, previous-layer key prediction, prediction gating | < 1–2% gain, or lost items |
+| More context modelling in the entropy coder | Every variant was larger than the current coder (lossless coding is exhausted) |
 
-## 沒有放進來的東西
+---
 
-- **模型權重**：Qwen3-8B，請從 Hugging Face 下載。
-- **資料**：RULER / LongBench 測試資料（`data/`）。
-- **`assets.pt`**（約 89 MB）：存 PCA 基底、預測矩陣和補償向量。可以用 `kvh/calibrate.py` 在 calibration 資料上重新產生。
-- 壓縮後的 blob 和實驗快取。
+## 3. How it was validated
 
-## 環境
+Local evaluation mirrors the grader exactly. The harness (`kvh/core.py`, `kvh/sweep.py`) prefills only the chat prefix and context, then calls `compress()` → `torch.save` → `decompress()`. Only after that does it feed the question and generate with the restored cache, using the official per-task `max_new_tokens` and string-match scoring. I checked this against the leaderboard from the second submission on: sub2 scored 98.3 locally and 98.29 online.
 
-- 1× NVIDIA A6000（48 GB）。
-- PyTorch + transformers；`scripts/setup.sh` 是環境安裝腳本。
-- 每題壓縮 + 解壓縮約 3 秒，峰值顯存約 23 GB。
+### 3.1 Test sets (all public data)
+
+All RULER items come from the public [simonjegou/ruler](https://huggingface.co/datasets/simonjegou/ruler) dataset (4k / 8k / 16k contexts, 13 task types). Splits are disjoint by source id.
+
+| Set | Items | Source | Used for |
+| --- | --- | --- | --- |
+| `calib` | 27 | RULER | Per-layer sensitivity for step allocation only |
+| `quick` | 26 | RULER | Smoke tests |
+| `dev` | 56 | RULER | Tuning. No other set was used for tuning |
+| `holdout` | 82 | RULER | Candidate screening |
+| `final` | 54 | RULER, separate seed | Untouched pre-submission check |
+| `holdoutp` | 82 | holdout + noise | Robustness (see 3.2) |
+| `mk2a` / `mk2b` / `mk2p` | 30 each | RULER multikey-2 lists, original + reformatted | List-rewrite checks |
+| `lb30` | 30 | Public LongBench-E (HotpotQA, MultiFieldQA-en) | Out-of-distribution real-text QA |
+| `lbx` | 48 | Public LongBench (2WikiMQA, MuSiQue, HotpotQA, MultiFieldQA-en, Qasper) | Out-of-distribution real-text QA |
+
+The online test set is hidden. From the leaderboard's reported kept-token ratio and ratio changes between submissions, I estimate its 30 items as about 20 needle-style items, 4 multikey lists and 6 long-text QA items. Most of the risk sits in those 6 QA items.
+
+### 3.2 Gates before every submission
+
+1. **Frozen copy.** `kvh/make_sub.py` writes a copy with every tunable hard-coded and no environment reads. `kvh/check_identical.py` confirms the frozen copy reconstructs bit-identical KV to the dev version.
+2. **Precheck.** `kvh/precheck.py` emulates the grader:
+   - allowed imports only;
+   - a 29 GB memory cap, below the 5090's 32 GB;
+   - per-item time ≤ 30 s on the A6000, with the official limit at 60 s;
+   - the longest 16k items included.
+
+   sub38 peaked at 24.7 s and 22.6 GB.
+3. **Lossless-change guard.** For changes meant to be lossless (packing, coding), `check_identical` requires bit-identical reconstruction against the previous online submission. Only the size may differ.
+4. **Quality on held-out sets.** holdout + final + noise-perturbed holdout, plus the list sets and LongBench sets for changes that touch those item types.
+5. **Noise-perturbed holdout** (`kvh/sweep.py --perturb 0.0039`): the prefill KV and the restored KV both get one bf16-ulp of relative noise. This imitates the numeric difference between our A6000 and the grader's 5090. Plain holdout was too optimistic; the perturbed version tracked online scores much better:
+
+| Submission | Perturbed holdout | Online |
+| --- | --- | --- |
+| sub11 | 92.8 | 90.58 |
+| sub9 | 94.2 | 94.59 |
+| sub10 | 96.6 | 96.26 |
+| kmvs20 | 95.1 | 97.89 |
+
+6. **Ratio projection.** Byte ratios against the last online submission on dev, scaled per item type, predicted online ratios within ~1–2%. sub38 was projected at 248× and scored 250.15×; sub42 was projected at 300–305× and scored 306.14×.
+
+### 3.3 Known blind spot
+
+Local sets predicted **ratio** precisely, but not the effect of **precision** changes on the hidden QA items. sub42 coarsened only the QA keys. Locally it matched or beat the baseline: RULER 9/10, LongBench 11/11, perturbed 10 vs 8. Online it lost about 17 points. Anything that changes QA precision should be treated as unverified until it is tested online.
+
+---
+
+## 4. Repository layout
+
+| Path | Contents |
+| --- | --- |
+| `solution/compress.py` | Final submission (sub38). All parameters frozen; needs `assets.pt` next to it |
+| `solution/compress_dev_v59.py` | Development version; every parameter can be overridden with `KVC_*` environment variables |
+| `kvh/` | Tooling. Evaluation harness (`core.py`, `sweep.py`), `precheck.py`, `check_identical.py`, `make_sub.py`, calibration (`calibrate.py`, `observe_sens.py`, `alloc*.py`), rANS prototypes, dataset builders (`make_dev.py`, `make_holdout.py`, `make_lbx.py`, …) and analysis probes |
+| `scripts/` | `build_sub.sh` (freeze + precheck + identity checks), `validate_sub.sh` (run all validation sets), per-submission configs `E_sub*.env`, and the source patches `patch_v40.py` … `patch_v59.py` that built each version |
+| `docs/zh/` | Notes written during the contest, in Chinese: method summary (`METHODS.md`), detailed results (`RESULTS.md`), status and timeline (`STATUS.md`, `PROGRESS_1213.md`), bottleneck analysis |
+
+## 5. Not included
+
+| Item | Why / how to get it |
+| --- | --- |
+| Qwen3-8B weights | Download `Qwen/Qwen3-8B` from Hugging Face |
+| `assets.pt` (89 MB) | PCA bases (rebuild with `kvh/calibrate.py` on WikiText-2) and cross-layer prediction matrices (fitted with a separate script that is not part of this repo) |
+| Datasets (`data/`, 289 MB) | Public RULER and LongBench; rebuild the splits with `kvh/make_*.py` |
+| Third-party code (`ext/`, 501 MB) | LongBench and restorekv checkouts used for reference |
+| Experiment outputs (`runs/`, 20 GB; `logs/`, 4 MB) | Score caches, compressed blobs, intermediate tables and sweep logs |
+| The other ~140 intermediate versions (`subs/`) | Superseded by the final and dev versions plus the patches in `scripts/` |
+| Server-specific job queues and handover notes | Tied to the lab server setup |
+
+## 6. Environment
+
+- Development: 1× NVIDIA RTX A6000 (48 GB). Grader: RTX 5090 (32 GB).
+- Python, PyTorch, transformers, Triton (`scripts/setup.sh`).
+- About 3 s per item for compress + decompress online; peak GPU memory about 23 GB.
